@@ -104,28 +104,8 @@
   </style>
 </head>
 <body class="bg-gray-50">
-  <!-- Password Gate -->
-  <div id="password-gate" class="min-h-screen flex items-center justify-center">
-    <div class="bg-white p-8 rounded-2xl shadow-sm border border-gray-100 w-full max-w-sm">
-      <h1 class="text-2xl font-semibold text-gray-900 mb-2">Stock Level Check</h1>
-      <p class="text-gray-500 text-sm mb-6">Please enter access password</p>
-      
-      <input type="password" id="password-input"
-        class="w-full px-4 py-3 border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent text-sm"
-        placeholder="Enter password"
-        onkeypress="if (event.key === 'Enter') checkPassword()">
-      
-      <button onclick="checkPassword()"
-        class="mt-3 w-full bg-gray-900 hover:bg-black text-white py-3 rounded-xl text-sm font-medium transition-colors">
-        Access Dashboard
-      </button>
-      
-      <p id="password-error" class="hidden text-red-500 text-xs mt-3 text-center">Incorrect password. Please try again.</p>
-    </div>
-  </div>
-
   <!-- Main Dashboard -->
-  <div id="dashboard" class="hidden min-h-screen p-4 md:p-8">
+  <div id="dashboard" class="min-h-screen p-4 md:p-8">
     <div class="max-w-7xl mx-auto">
       <!-- Header -->
       <div class="flex flex-col md:flex-row md:items-center justify-between mb-6 gap-y-4">
@@ -172,10 +152,13 @@
       <!-- SKU Lookup -->
       <div class="bg-white rounded-2xl shadow-sm border border-gray-100 p-4 mb-4">
         <div class="flex flex-col md:flex-row gap-3">
-          <input type="text" id="sku-lookup-input"
-            class="flex-1 px-4 py-2 border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm font-mono"
-            placeholder="Enter SKU for live lookup (e.g. SM-F9760ZKPTGY)..."
-            onkeypress="if (event.key === 'Enter') lookupSku()">
+          <div class="relative flex-1">
+            <input type="text" id="sku-lookup-input"
+              class="w-full px-4 py-2 border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm"
+              placeholder="Enter SKU or product name for live lookup (e.g. Galaxy Z Fold8)..."
+              autocomplete="off">
+            <div id="sku-suggestions" class="hidden absolute left-0 right-0 top-full mt-1 bg-white border border-gray-200 rounded-xl shadow-lg z-50 overflow-hidden max-h-80 overflow-y-auto"></div>
+          </div>
           <button onclick="lookupSku()" id="sku-lookup-btn"
             class="px-5 py-2 bg-gray-900 hover:bg-black text-white rounded-xl text-sm font-medium transition-colors whitespace-nowrap">
             Look up SKU
@@ -188,7 +171,7 @@
       <div class="flex flex-col md:flex-row gap-3 mb-4">
         <input type="text" id="search-input"
           class="flex-1 px-4 py-2 border border-gray-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm"
-          placeholder="Search by product name..."
+          placeholder="Filter the tracked product list below"
           oninput="applyFilters()">
 
         <select id="filter-stock" onchange="applyFilters()"
@@ -230,37 +213,179 @@
   </div>
 
   <script>
-    const PASSWORD = "samsunghk2026";
     const JSON_URL = "data/products.json";
     const API_BASE = "https://p1-sms-api-cdn.shop.samsung.com/hk/servicesv2/getSimpleProductsInfo";
+    const SKU_REF_URL = "https://sehk-magic.pages.dev/public/data/sku-ref.csv";
     const MAX_SKUS_PER_CALL = 4;
 
-    let hasAccess = false;
     let cachedProducts = [];
     let cachedStockMap = {};
 
-    const SESSION_KEY = "slc_unlocked";
+    // SKU reference (SKU <-> product name) from sehk-magic CSV.
+    // If it fails to load, lookup silently falls back to SKU-only mode.
+    let skuRefLoaded = false;
+    let skuRefBySku = new Map(); // SKU -> product name ("" if no usable name)
+    let skuRefList = [];         // [{sku, name}] cleaned rows for suggestions
 
-    function unlockDashboard() {
-      hasAccess = true;
-      document.getElementById("password-gate").classList.add("hidden");
-      document.getElementById("dashboard").classList.remove("hidden");
-      loadInitialData();
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
     }
 
-    function checkPassword() {
-      const input = document.getElementById("password-input");
-      const errorEl = document.getElementById("password-error");
-      
-      if (input.value === PASSWORD) {
-        try { sessionStorage.setItem(SESSION_KEY, "1"); } catch (e) {}
-        errorEl.classList.add("hidden");
-        unlockDashboard();
-      } else {
-        errorEl.classList.remove("hidden");
-        input.value = "";
-        input.focus();
+    // Minimal CSV parser with quoted-field support
+    function parseCsv(text) {
+      const rows = [];
+      let row = [], field = "", inQuotes = false;
+      for (let i = 0; i < text.length; i++) {
+        const c = text[i];
+        if (inQuotes) {
+          if (c === '"') {
+            if (text[i + 1] === '"') { field += '"'; i++; }
+            else inQuotes = false;
+          } else field += c;
+        } else {
+          if (c === '"') inQuotes = true;
+          else if (c === ',') { row.push(field); field = ""; }
+          else if (c === '\n' || c === '\r') {
+            if (c === '\r' && text[i + 1] === '\n') i++;
+            row.push(field); field = "";
+            if (row.length > 1 || row[0] !== "") rows.push(row);
+            row = [];
+          } else field += c;
+        }
       }
+      if (field !== "" || row.length) { row.push(field); rows.push(row); }
+      return rows;
+    }
+
+    function cleanRefName(name) {
+      return (name || "").trim().replace(/<br\s*\/?>/gi, " ").replace(/\s+/g, " ").trim();
+    }
+
+    async function loadSkuRef() {
+      try {
+        const resp = await fetch(SKU_REF_URL, { cache: "no-cache" });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const rows = parseCsv(await resp.text());
+
+        // Name map: last row with a real name (name != SKU) wins
+        for (const r of rows) {
+          const sku = (r[0] || "").trim();
+          const name = cleanRefName(r[1]);
+          if (!sku) continue;
+          if (name && name.toUpperCase() !== sku.toUpperCase()) skuRefBySku.set(sku, name);
+          else if (!skuRefBySku.has(sku)) skuRefBySku.set(sku, "");
+        }
+
+        // Suggestion list: filter junk rows, first clean row per SKU
+        const JUNK_SKU = /^(TEST-|SWAP-)/i;
+        const seen = new Set();
+        for (const r of rows) {
+          const sku = (r[0] || "").trim();
+          const name = cleanRefName(r[1]);
+          if (!sku || !name) continue;
+          if (JUNK_SKU.test(sku)) continue;
+          if (name.toUpperCase() === sku.toUpperCase()) continue;
+          if (seen.has(sku)) continue;
+          seen.add(sku);
+          skuRefList.push({ sku, name });
+        }
+        skuRefLoaded = true;
+      } catch (e) {
+        console.warn("SKU ref unavailable; name search disabled:", e);
+      }
+    }
+
+    function findSkuSuggestions(query, limit = 8) {
+      const q = query.trim().toLowerCase();
+      if (q.length < 2 || !skuRefList.length) return [];
+      const scored = [];
+      for (const item of skuRefList) {
+        const name = item.name.toLowerCase();
+        const sku = item.sku.toLowerCase();
+        let score = -1;
+        if (sku === q) score = 0;
+        else if (sku.startsWith(q)) score = 1;
+        else if (name.startsWith(q)) score = 2;
+        else if (name.includes(q)) score = 3;
+        if (score >= 0) scored.push({ item, score });
+      }
+      scored.sort((a, b) => a.score - b.score);
+      return scored.slice(0, limit).map(s => s.item);
+    }
+
+    // --- Typeahead dropdown ---
+    let suggestionItems = [];
+    let suggestionIndex = -1;
+
+    function hideSuggestions() {
+      document.getElementById("sku-suggestions").classList.add("hidden");
+      suggestionItems = [];
+      suggestionIndex = -1;
+    }
+
+    function renderSuggestions(query) {
+      const box = document.getElementById("sku-suggestions");
+      suggestionItems = findSkuSuggestions(query);
+      suggestionIndex = -1;
+      if (!suggestionItems.length) { box.classList.add("hidden"); return; }
+      box.innerHTML = suggestionItems.map((it, i) => `
+        <button type="button" data-idx="${i}" class="sku-suggestion w-full text-left px-4 py-2.5 hover:bg-gray-50 border-b border-gray-100 last:border-0">
+          <div class="text-sm text-gray-900">${escapeHtml(it.name)}</div>
+          <div class="text-[11px] font-mono text-gray-400">${escapeHtml(it.sku)}</div>
+        </button>`).join("");
+      box.classList.remove("hidden");
+      box.querySelectorAll(".sku-suggestion").forEach(el => {
+        el.addEventListener("mousedown", (e) => {
+          e.preventDefault(); // run before input blur hides the dropdown
+          pickSuggestion(Number(el.dataset.idx));
+        });
+      });
+    }
+
+    function pickSuggestion(i) {
+      const item = suggestionItems[i];
+      if (!item) return;
+      document.getElementById("sku-lookup-input").value = item.sku;
+      hideSuggestions();
+      lookupSku();
+    }
+
+    function highlightSuggestion(i) {
+      const els = document.querySelectorAll("#sku-suggestions .sku-suggestion");
+      els.forEach((el, idx) => el.classList.toggle("bg-gray-100", idx === i));
+      if (els[i]) els[i].scrollIntoView({ block: "nearest" });
+    }
+
+    function wireLookupInput() {
+      const input = document.getElementById("sku-lookup-input");
+      input.addEventListener("input", () => renderSuggestions(input.value));
+      input.addEventListener("keydown", (e) => {
+        const box = document.getElementById("sku-suggestions");
+        const open = !box.classList.contains("hidden");
+        if (e.key === "ArrowDown" && open) {
+          e.preventDefault();
+          suggestionIndex = Math.min(suggestionIndex + 1, suggestionItems.length - 1);
+          highlightSuggestion(suggestionIndex);
+        } else if (e.key === "ArrowUp" && open) {
+          e.preventDefault();
+          suggestionIndex = Math.max(suggestionIndex - 1, 0);
+          highlightSuggestion(suggestionIndex);
+        } else if (e.key === "Enter") {
+          if (open && suggestionIndex >= 0) {
+            e.preventDefault();
+            pickSuggestion(suggestionIndex);
+          } else {
+            hideSuggestions();
+            lookupSku();
+          }
+        } else if (e.key === "Escape") {
+          hideSuggestions();
+        }
+      });
+      input.addEventListener("blur", () => setTimeout(hideSuggestions, 150));
+      document.addEventListener("click", (e) => {
+        if (!e.target.closest("#sku-suggestions") && e.target !== input) hideSuggestions();
+      });
     }
 
     function getStockClass(stockLevel) {
@@ -377,12 +502,24 @@
       const input = document.getElementById("sku-lookup-input");
       const resultEl = document.getElementById("sku-lookup-result");
       const btn = document.getElementById("sku-lookup-btn");
-      const sku = input.value.trim().toUpperCase();
+      const raw = input.value.trim();
+      let sku = raw.toUpperCase();
 
       if (!sku) {
         resultEl.classList.remove("hidden");
-        resultEl.innerHTML = `<div class="text-sm text-gray-400">Enter a SKU above to look up.</div>`;
+        resultEl.innerHTML = `<div class="text-sm text-gray-400">Enter a SKU or product name above to look up.</div>`;
         return;
+      }
+
+      // If input isn't a known SKU, try resolving it as a product name via the CSV ref
+      if (skuRefLoaded && !skuRefBySku.has(sku) && !cachedProducts.some(p => p.sku.toUpperCase() === sku)) {
+        const exact = skuRefList.filter(it => it.name.toLowerCase() === raw.toLowerCase());
+        if (exact.length === 1) {
+          sku = exact[0].sku;
+        } else {
+          const partial = findSkuSuggestions(raw, 100);
+          if (partial.length === 1) sku = partial[0].sku;
+        }
       }
 
       btn.disabled = true;
@@ -428,9 +565,10 @@
         if (item.shippingETA && item.shippingETA.trim() !== "") eta = item.shippingETA.trim();
         else if (item.backOrderMessage && item.backOrderMessage.trim() !== "") eta = item.backOrderMessage.trim();
 
-        // Name: from local products.json if tracked, otherwise whatever the API gives
-        const known = cachedProducts.find(p => p.sku === sku);
-        const name = known ? known.name : (item.productName || item.name || "Not in tracked product list");
+        // Name priority: CSV ref -> tracked products.json -> API -> fallback
+        const refName = skuRefBySku.get(sku);
+        const known = cachedProducts.find(p => p.sku.toUpperCase() === sku);
+        const name = (refName && refName.trim()) || (known ? known.name : null) || item.productName || item.name || "Not in tracked product list";
 
         resultEl.innerHTML = `
           <div class="flex flex-col md:flex-row md:items-center gap-y-3 gap-x-6">
@@ -785,16 +923,9 @@
     }
 
     window.onload = () => {
-      // Session-based unlock: if the password was already entered in this
-      // tab/session, skip the gate entirely (sessionStorage dies with the tab).
-      let unlocked = false;
-      try { unlocked = sessionStorage.getItem(SESSION_KEY) === "1"; } catch (e) {}
-      if (unlocked) {
-        unlockDashboard();
-        return;
-      }
-      const pwInput = document.getElementById("password-input");
-      if (pwInput) pwInput.focus();
+      loadSkuRef();       // async, non-blocking; enables name search + names in results
+      wireLookupInput();
+      loadInitialData();
     };
   </script>
 </body>
