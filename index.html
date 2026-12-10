@@ -295,7 +295,7 @@
       }
     }
 
-    function findSkuSuggestions(query, limit = 8) {
+    function findSkuSuggestions(query, limit = 15) {
       const q = query.trim().toLowerCase();
       if (q.length < 2 || !skuRefList.length) return [];
       const scored = [];
@@ -328,11 +328,15 @@
       suggestionItems = findSkuSuggestions(query);
       suggestionIndex = -1;
       if (!suggestionItems.length) { box.classList.add("hidden"); return; }
+      const totalMatches = findSkuSuggestions(query, 1000).length;
+      const footer = suggestionItems.length >= 2
+        ? `<div class="px-4 py-2 bg-gray-50 text-[11px] text-gray-400 border-t border-gray-100">\u21b5 Enter \u2014 look up all ${suggestionItems.length}${totalMatches > suggestionItems.length ? ` of ${totalMatches}` : ""} matches</div>`
+        : "";
       box.innerHTML = suggestionItems.map((it, i) => `
         <button type="button" data-idx="${i}" class="sku-suggestion w-full text-left px-4 py-2.5 hover:bg-gray-50 border-b border-gray-100 last:border-0">
           <div class="text-sm text-gray-900">${escapeHtml(it.name)}</div>
           <div class="text-[11px] font-mono text-gray-400">${escapeHtml(it.sku)}</div>
-        </button>`).join("");
+        </button>`).join("") + footer;
       box.classList.remove("hidden");
       box.querySelectorAll(".sku-suggestion").forEach(el => {
         el.addEventListener("mousedown", (e) => {
@@ -374,6 +378,14 @@
           if (open && suggestionIndex >= 0) {
             e.preventDefault();
             pickSuggestion(suggestionIndex);
+          } else if (open && suggestionItems.length >= 2) {
+            // Batch mode: look up every suggested product
+            e.preventDefault();
+            const items = suggestionItems;
+            const total = findSkuSuggestions(input.value, 1000).length;
+            const query = input.value.trim();
+            hideSuggestions();
+            lookupBatch(items, total, query);
           } else {
             hideSuggestions();
             lookupSku();
@@ -593,6 +605,74 @@
       } catch (error) {
         console.error("SKU lookup failed:", error);
         resultEl.innerHTML = `<div class="text-sm text-red-500">Lookup failed: ${error.message}. Check console for details.</div>`;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Look up SKU";
+      }
+    }
+
+    // Batch lookup: fetch stock for every suggested product and render the full list.
+    // Successful rows render first (in suggestion order); per-SKU errors sink to the bottom.
+    async function lookupBatch(items, totalMatches, query) {
+      const resultEl = document.getElementById("sku-lookup-result");
+      const btn = document.getElementById("sku-lookup-btn");
+      btn.disabled = true;
+      btn.textContent = "Looking up...";
+      resultEl.classList.remove("hidden");
+      resultEl.innerHTML = `<div class="text-sm text-gray-400">Looking up ${items.length} products...</div>`;
+      try {
+        const skus = items.map(it => it.sku);
+        const results = await fetchStockData(skus, true);
+        const bySku = new Map(results.map(r => [r.productCode, r]));
+        const rows = items.map(it => {
+          const r = bySku.get(it.sku);
+          if (!r) return { ...it, error: "Not found in Samsung HK shop" };
+          if (r.shippingETA === "Error" && (r.stockLevel === "—" || r.stockLevel === null || r.stockLevel === undefined)) {
+            return { ...it, error: "Lookup error" };
+          }
+          return { ...it, stock: r.stockLevel, eta: r.shippingETA };
+        });
+        const ok = rows.filter(r => !r.error);
+        const bad = rows.filter(r => r.error);
+        const truncated = totalMatches > items.length;
+        const header = `<div class="text-xs text-gray-400 mb-3">${items.length}${truncated ? ` of ${totalMatches}` : ""} matches for "${escapeHtml(query)}"${truncated ? ` — <span class="text-gray-500">refine your search to narrow down</span>` : ""}</div>`;
+        const renderRow = r => {
+          if (r.error) {
+            return `<div class="flex items-center gap-x-4 py-2 border-b border-gray-100 last:border-0 opacity-60">
+              <div class="min-w-0 flex-1">
+                <div class="text-sm text-gray-500 truncate">${escapeHtml(r.name)}</div>
+                <div class="text-[11px] font-mono text-gray-400">${escapeHtml(r.sku)}</div>
+              </div>
+              <div class="text-xs text-red-500 whitespace-nowrap">⚠️ ${r.error}</div>
+            </div>`;
+          }
+          const rawLvl = r.stock;
+          const lvl = parseInt(rawLvl);
+          let stockDisplay, style;
+          if (rawLvl === null || rawLvl === undefined || rawLvl === "—" || isNaN(lvl)) {
+            stockDisplay = "Unknown";
+            style = { bg: "stock-medium", dot: "yellow" };
+          } else {
+            stockDisplay = lvl === 0 ? "OUT OF STOCK" : lvl;
+            style = getStockClass(lvl);
+          }
+          return `<div class="flex flex-col md:flex-row md:items-center gap-y-1 gap-x-4 py-2 border-b border-gray-100 last:border-0">
+            <div class="min-w-0 flex-1">
+              <div class="text-sm text-gray-900">${escapeHtml(r.name)}</div>
+              <div class="text-[11px] font-mono text-gray-400">${escapeHtml(r.sku)}</div>
+            </div>
+            <div class="flex items-center gap-x-4 shrink-0">
+              <span class="inline-flex items-center px-3 py-1 rounded-full text-xs font-medium ${style.bg}">
+                <span class="status-dot ${style.dot}"></span>
+                ${stockDisplay}
+              </span>
+              <span class="text-xs text-gray-500 md:w-44 md:text-right">${escapeHtml(r.eta || "—")}</span>
+            </div>
+          </div>`;
+        };
+        resultEl.innerHTML = header + ok.map(renderRow).join("") + bad.map(renderRow).join("");
+      } catch (e) {
+        resultEl.innerHTML = `<div class="text-sm text-red-500">Batch lookup failed: ${escapeHtml(e.message)}</div>`;
       } finally {
         btn.disabled = false;
         btn.textContent = "Look up SKU";
